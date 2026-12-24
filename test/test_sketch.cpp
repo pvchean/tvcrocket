@@ -63,10 +63,14 @@ size_t GpsPort::write(const uint8_t* b, size_t len) {   // receiver: accept vali
   return len;
 }
 static void put32(uint8_t* p, double v) { const int32_t i = (int32_t)llrint(v); memcpy(p, &i, 4); }
+static unsigned nFix = 0;
 static void sendPvt() {
   if (!Serial1.pvtOn || Serial1.baud != Serial1.rcvrBaud) return;
-  const Truth x = truth(simUs * 1e-6); uint8_t f[100] = {0xB5, 0x62, 1, 7, 92, 0}; uint8_t* p = f + 6;
+  const double tn = simUs * 1e-6;
+  if (tn > 70 && tn < 76) return;                    // GPS outage
+  Truth x = truth(tn - .12); uint8_t f[100] = {0xB5, 0x62, 1, 7, 92, 0}; uint8_t* p = f + 6;
   const double lat0 = 47.0, lon0 = 8.0, m2d = 57.29577951308232 / 6371000.0;
+  if ((++nFix % 37) == 0) { x.p.x += 30; x.v.y -= 8; }  // bad fix
   p[20] = 3; p[21] = 1; p[23] = 12;
   put32(p + 24, 1e7 * (lon0 + (x.p.y + n(.8f)) * m2d / cos(lat0 / 57.29577951308232)));
   put32(p + 28, 1e7 * (lat0 + (x.p.x + n(.8f)) * m2d)); put32(p + 36, 1e3 * (400 - x.p.z + n(1.2f)));
@@ -77,12 +81,21 @@ static void sendPvt() {
 }
 int main() {
   setup();
+  bool lostSeen = false, tiltKept = true, okBefore = false, okAfter = false;
   uint64_t nextGps = simUs; double st = 0, sy = 0, sv = 0, mt = 0; long k = 0, ns = 0;
   while (simUs < 90000000ull) {
     simUs += 500;
     if (++k % 9973 == 0) simUs += 30000;             // occasional 30 ms loop stall
     if (simUs >= nextGps) { sendPvt(); nextGps += 200000; }
     loop();
+    const double t = simUs * 1e-6;
+    if (k % 40 == 0) {
+      const NavState s = readNavState();
+      const bool all = s.tilt_ok && s.yaw_ok && s.vel_ok && s.pos_ok;
+      if (t > 69 && t < 69.9) okBefore = all;
+      if (t > 73 && t < 75.9) { if (!s.vel_ok && !s.pos_ok) lostSeen = true; if (!s.tilt_ok) tiltKept = false; }
+      if (t > 85) okAfter = all;
+    }
     if (g_initState == kRunning && simUs > 35000000ull && k % 40 == 0) {
       const Truth x = truth(simUs * 1e-6);
       Quat z = qMul(x.q, qConj(g_eskf.attitude())); if (z.w < 0) z = {-z.w, -z.x, -z.y, -z.z};
@@ -95,5 +108,8 @@ int main() {
   const double T = sqrt(st / ns) * 57.3, Y = sqrt(sy / ns) * 57.3, V = sqrt(sv / ns);
   const bool ok = T < 0.7 && Y < 3 && V < 0.15 && accelCfg2 == 3;
   printf("tilt rms %.2f max %.2f deg | yaw rms %.2f deg | vel rms %.3f m/s  %s\n", T, sqrt(mt) * 57.3, Y, V, ok ? "PASS" : "FAIL");
-  return !ok;
+  const bool fl = okBefore && lostSeen && tiltKept && okAfter;
+  printf("valid flags: before outage %d, vel/pos cleared in outage %d, tilt kept %d, after %d; bad fixes rejected %u, covariance resets %u  %s\n",
+         okBefore, lostSeen, tiltKept, okAfter, (unsigned)g_eskf.gpsRejected(), (unsigned)g_eskf.healthResets(), fl ? "PASS" : "FAIL");
+  return !(ok && fl);
 }

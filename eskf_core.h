@@ -11,16 +11,24 @@
 // Updates: sequential scalar EKF steps for GPS pos/vel and mag heading.
 // Compiled unchanged by the Arduino sketch and the host simulation.
 //
-// Numerics: states/residuals are float32; the covariance matrix and all
-// covariance arithmetic are double-precision (float32 loses PSD-ness once P
-// approaches its steady-state floor — see the P_ member note below).
+// Numerics: float32 everywhere (the ESP32 has no double-precision FPU). The
+// covariance stays positive because every step makes it symmetric again, the
+// update uses the Joseph form, and the process noise is realistic. A covariance
+// fault resets P and is counted (healthResets()). test/ compares this with a
+// double-precision build (-DESKF_COV_T=double).
 // ============================================================================
 #pragma once
 
 #include "eskf_math.h"
+#include <stdint.h>
 #include <string.h>
 
 namespace eskf {
+
+#ifndef ESKF_COV_T
+#define ESKF_COV_T float
+#endif
+typedef ESKF_COV_T Cov;       // covariance scalar type
 
 constexpr int kNx = 15;      // error-state dimension
 constexpr int kIdxTh = 0;    // attitude error (rotation vector, body)
@@ -40,6 +48,14 @@ struct EskfConfig {
   float r_gps_pos;  // m per axis
   float r_gps_vel;  // m/s per axis
   float r_yaw;      // rad, magnetic heading (noise + calibration error)
+  // Scale-factor and cross-axis errors, as a fraction. They add process noise in
+  // proportion to the rate / specific force, so fast motion is not over-trusted.
+  float gyro_sf;
+  float accel_sf;
+  // GPS handling.
+  float gate_sigma;   // reject a fix with an innovation above this (0 = off)
+  int max_reject;     // after this many rejections in a row, accept again
+  Vec3 gps_lever;     // GPS antenna position from the IMU, body frame [m]
   // Initial covariance 1-sigma values.
   float p0_att;     // rad
   float p0_vel;     // m/s
@@ -64,10 +80,24 @@ class Eskf {
     bg_ = gyro_bias;
     ba_ = v3(0, 0, 0);
     memset(dx_, 0, sizeof(dx_));
-    // P0 = block-diagonal
-    double P[kNx][kNx];
+    have_yaw_ = dot(mag_body, mag_body) > 0.0f;
+    w_ = v3(0, 0, 0);
+    a_ned_ = v3(0, 0, 0);
+    hist_n_ = 0;
+    reject_run_ = 0;
+    resetCov();
+    initialized_ = true;
+    gps_seen_ = false;
+  }
+
+  // Block-diagonal P0. Without a magnetometer the yaw is unknown.
+  void resetCov() {
+    Cov P[kNx][kNx];
     memset(P, 0, sizeof(P));
-    diag(P, cfg_.p0_att * cfg_.p0_att);
+    const float a2 = cfg_.p0_att * cfg_.p0_att, y2 = have_yaw_ ? a2 : 1.0f;
+    for (int i = 0; i < 3; ++i)
+      for (int j = 0; j < 3; ++j)
+        P[i][j] = (i == j ? a2 : 0.0f) + (y2 - a2) * Rmat(q_, 2, i) * Rmat(q_, 2, j);
     for (int i = 0; i < 3; ++i) {
       P[kIdxV + i][kIdxV + i] = cfg_.p0_vel * cfg_.p0_vel;
       P[kIdxP + i][kIdxP + i] = cfg_.p0_pos * cfg_.p0_pos;
@@ -75,8 +105,6 @@ class Eskf {
       P[kIdxBa + i][kIdxBa + i] = cfg_.p0_ba * cfg_.p0_ba;
     }
     memcpy(P_, P, sizeof(P_));
-    initialized_ = true;
-    gps_seen_ = false;
   }
 
   bool initialized() const { return initialized_; }
@@ -88,27 +116,39 @@ class Eskf {
   Vec3 position() const { return p_; }
   Vec3 gyroBias() const { return bg_; }
   Vec3 accelBias() const { return ba_; }
-  const double (&cov())[kNx][kNx] { return P_; }
+  Vec3 rates() const { return w_; }        // body rates, bias removed [rad/s]
+  Vec3 accelNed() const { return a_ned_; } // gravity removed [m/s^2]
+  const Cov (&cov() const)[kNx][kNx] { return P_; }
+  uint32_t gpsRejected() const { return n_gps_rejected_; }
+  uint32_t healthResets() const { return n_health_; }
+  // 1-sigma tilt (worst horizontal axis bound) and yaw about NED Down [rad].
+  float sigmaYaw() const { return sqrtf(fmaxf(yawVar(), 0.0f)); }
+  float sigmaTilt() const {
+    return sqrtf(fmaxf((float)(P_[0][0] + P_[1][1] + P_[2][2]) - yawVar(), 0.0f));
+  }
 
   // ---------------------------------------------------------- prediction --
   // One IMU sample: gyro (rad/s, body), accel (m/s^2 specific force, body).
   void predict(const Vec3& gyro_raw, const Vec3& accel_raw, float dt) {
-    if (!initialized_ || dt <= 0.0f) return;
+    if (!initialized_ || !(dt > 0.0f) || !finite(gyro_raw) || !finite(accel_raw)) return;
     const Vec3 wg = gyro_raw - bg_;            // bias-corrected rates
     const Vec3 wa = accel_raw - ba_;           // bias-corrected specific force
 
     // --- nominal state propagation ---
     q_ = qNormalize(qIntegrate(q_, wg, dt));
     const Vec3 g_ned = v3(0.0f, 0.0f, kGravity);
-    v_ = v_ + (qRotate(q_, wa) + g_ned) * dt;  // NED: +g along z
+    w_ = wg;
+    a_ned_ = qRotate(q_, wa) + g_ned;          // NED: +g along z
+    v_ = v_ + a_ned_ * dt;
     p_ = p_ + v_ * dt;
+    pushHist(dt);
 
     // --- error-state transition matrix Phi = I + F*dt (first order) ---
     // F blocks:
     //   dth: -[wg]x dth - dbg
     //   dv : -R [wa]x dth - R dba
     //   dp :  dv
-    double F[kNx][kNx];
+    Cov F[kNx][kNx];
     memset(F, 0, sizeof(F));
     // attitude error block: -[wg]x
     F[kIdxTh + 0][kIdxTh + 1] = wg.z;  F[kIdxTh + 0][kIdxTh + 2] = -wg.y;
@@ -137,56 +177,90 @@ class Eskf {
     for (int i = 0; i < 3; ++i) F[kIdxP + i][kIdxV + i] = 1.0f;
 
     // Phi = I + F*dt
-    double Phi[kNx][kNx];
+    Cov Phi[kNx][kNx];
     for (int i = 0; i < kNx; ++i)
       for (int j = 0; j < kNx; ++j)
         Phi[i][j] = (i == j ? 1.0f : 0.0f) + F[i][j] * dt;
 
     // P <- Phi P Phi^T + Q ; Q = blkdiag(arw^2, vrw^2, 0, bg_rw^2, ba_rw^2)*dt
-    double Q[kNx][kNx];
+    // plus the scale-factor terms
+    Cov Q[kNx][kNx];
     memset(Q, 0, sizeof(Q));
     const float sq_arw = cfg_.arw * cfg_.arw * dt;
     const float sq_vrw = cfg_.vrw * cfg_.vrw * dt;
+    const float sq_asf = cfg_.accel_sf * cfg_.accel_sf * dot(wa, wa) * dt;
     const float sq_bg = cfg_.bg_rw * cfg_.bg_rw * dt;
     const float sq_ba = cfg_.ba_rw * cfg_.ba_rw * dt;
     for (int i = 0; i < 3; ++i) {
-      Q[kIdxTh + i][kIdxTh + i] = sq_arw;
-      Q[kIdxV + i][kIdxV + i] = sq_vrw;
+      const float kw = cfg_.gyro_sf * pick(wg, i);
+      Q[kIdxTh + i][kIdxTh + i] = sq_arw + kw * kw * dt;
+      Q[kIdxV + i][kIdxV + i] = sq_vrw + sq_asf;
       Q[kIdxBg + i][kIdxBg + i] = sq_bg;
       Q[kIdxBa + i][kIdxBa + i] = sq_ba;
     }
-    double PP[kNx][kNx];
+    Cov PP[kNx][kNx];
     matMulSym(Phi, P_, PP);           // Phi * P * Phi^T
-    double Pn[kNx][kNx];
     for (int i = 0; i < kNx; ++i)
-      for (int j = 0; j < kNx; ++j) Pn[i][j] = PP[i][j] + Q[i][j];
-    memcpy(P_, Pn, sizeof(P_));
+      for (int j = 0; j < kNx; ++j)
+        P_[i][j] = Cov(0.5) * (PP[i][j] + PP[j][i]) + Q[i][j];
+    healthCheck();
   }
 
   // ----------------------------------------------------------- updates ----
   // GPS position + velocity fix (NED, m / m/s). Sequential scalar updates.
   // sig_h/sig_v/sig_vel: receiver-reported accuracies [m, m, m/s]; the config
   // values are the lower limits (0 -> use the config value).
-  void updateGps(const Vec3& p_meas, const Vec3& v_meas, float sig_h = 0.0f,
-                 float sig_v = 0.0f, float sig_vel = 0.0f) {
-    if (!initialized_) return;
-    gps_seen_ = true;
-    const Vec3 rp = p_meas - p_;
-    const Vec3 rv = v_meas - v_;
+  // age: time from the measurement to now [s]. The fix is compared with the
+  // stored state of that time and the correction is applied to the state of now
+  // (Larsen 1998, same method as PositiveEigen pe_eskf).
+  // Returns false if the fix was rejected (bad number, or outside gate_sigma).
+  bool updateGps(const Vec3& p_meas, const Vec3& v_meas, float sig_h = 0.0f,
+                 float sig_v = 0.0f, float sig_vel = 0.0f, float age = 0.0f) {
+    if (!initialized_ || !finite(p_meas) || !finite(v_meas)) return false;
+    const Hist h = histAt(age);
+    const Vec3 rp = p_meas - h.p;
+    const Vec3 rv = v_meas - h.v;
     const float sv = fmaxf(sig_vel, cfg_.r_gps_vel);
+    float sp[3];
+    for (int i = 0; i < 3; ++i) sp[i] = fmaxf(i < 2 ? sig_h : sig_v, cfg_.r_gps_pos);
+
+    // Outlier gate on the whole fix. After max_reject rejections in a row the
+    // filter is more likely wrong than the GPS: reopen position and velocity.
+    if (cfg_.gate_sigma > 0.0f) {
+      bool bad = false;
+      const float g2 = cfg_.gate_sigma * cfg_.gate_sigma;
+      for (int i = 0; i < 3; ++i) {
+        const float a = pick(rp, i), b = pick(rv, i);
+        if (a * a > g2 * (P_[kIdxP + i][kIdxP + i] + sp[i] * sp[i])) bad = true;
+        if (b * b > g2 * (P_[kIdxV + i][kIdxV + i] + sv * sv)) bad = true;
+      }
+      if (bad) {
+        ++n_gps_rejected_;
+        if (++reject_run_ < cfg_.max_reject) return false;
+        for (int i = kIdxV; i < kIdxP + 3; ++i)
+          for (int j = 0; j < kNx; ++j) P_[i][j] = P_[j][i] = 0;
+        for (int i = 0; i < 3; ++i) {
+          const float a = pick(rp, i), b = pick(rv, i);
+          P_[kIdxP + i][kIdxP + i] = cfg_.p0_pos * cfg_.p0_pos + a * a;
+          P_[kIdxV + i][kIdxV + i] = cfg_.p0_vel * cfg_.p0_vel + b * b;
+        }
+      }
+    }
+    reject_run_ = 0;
+    gps_seen_ = true;
     for (int i = 0; i < 3; ++i) {
-      const float sp = fmaxf(i < 2 ? sig_h : sig_v, cfg_.r_gps_pos);
       // position residual: H = e_{p_i}
       float H[kNx];
       memset(H, 0, sizeof(H));
       H[kIdxP + i] = 1.0f;
-      scalarUpdate(H, pick(rp, i), sp * sp);
+      scalarUpdate(H, pick(rp, i), sp[i] * sp[i]);
       // velocity residual: H = e_{v_i}
       memset(H, 0, sizeof(H));
       H[kIdxV + i] = 1.0f;
       scalarUpdate(H, pick(rv, i), sv * sv);
     }
     inject();
+    return true;
   }
 
   // Magnetometer update, used as a HEADING measurement only.
@@ -196,12 +270,13 @@ class Eskf {
   // error about NED Down. Field strength and inclination are not used, because
   // an error in either one would otherwise be absorbed as a false tilt.
   void updateMag(const Vec3& mag_body, float decl) {
-    if (!initialized_) return;
+    if (!initialized_ || !finite(mag_body)) return;
     const Vec3 m = qRotate(q_, mag_body);
     const float mh2 = m.x * m.x + m.y * m.y;
     // Near-vertical field (dip > ~84 deg) or no field: heading not observable.
     if (mh2 <= 0.01f * dot(m, m)) return;
     const float r = wrapPi(decl - atan2f(m.y, m.x));
+    have_yaw_ = true;
     // dtheta_ned = R * dtheta_body, so H = row 3 of R.
     float H[kNx];
     memset(H, 0, sizeof(H));
@@ -215,42 +290,90 @@ class Eskf {
     q_ = qNormalize(qMul(q_, qFromRotVec(v3(dx_[kIdxTh], dx_[kIdxTh + 1], dx_[kIdxTh + 2]))));
     v_ = v_ + v3(dx_[kIdxV], dx_[kIdxV + 1], dx_[kIdxV + 2]);
     p_ = p_ + v3(dx_[kIdxP], dx_[kIdxP + 1], dx_[kIdxP + 2]);
+    // Move the stored states too, so the next late fix is not corrected twice.
+    for (int i = 0; i < hist_n_; ++i) {
+      hist_[i].v = hist_[i].v + v3(dx_[kIdxV], dx_[kIdxV + 1], dx_[kIdxV + 2]);
+      hist_[i].p = hist_[i].p + v3(dx_[kIdxP], dx_[kIdxP + 1], dx_[kIdxP + 2]);
+    }
     bg_ = bg_ + v3(dx_[kIdxBg], dx_[kIdxBg + 1], dx_[kIdxBg + 2]);
     ba_ = ba_ + v3(dx_[kIdxBa], dx_[kIdxBa + 1], dx_[kIdxBa + 2]);
     memset(dx_, 0, sizeof(dx_));
   }
 
  private:
+  // History of the GPS ANTENNA position and velocity, newest at hist_head_.
+  struct Hist { uint32_t t_us; Vec3 p, v; };
+  static constexpr int kHistN = 64;   // 320 ms at 200 Hz
+
+  void pushHist(float dt) {
+    t_us_ += (uint32_t)(dt * 1e6f + 0.5f);
+    hist_head_ = (hist_head_ + 1) % kHistN;
+    if (hist_n_ < kHistN) ++hist_n_;
+    else hist_n_ = kHistN;
+    hist_[hist_head_] = {t_us_, p_ + qRotate(q_, cfg_.gps_lever),
+                         v_ + qRotate(q_, cross(w_, cfg_.gps_lever))};
+  }
+  // Newest stored state that is at least `age` old (else the oldest one).
+  Hist histAt(float age) const {
+    if (hist_n_ == 0) return {t_us_, p_ + qRotate(q_, cfg_.gps_lever), v_};
+    const uint32_t a = (uint32_t)(fmaxf(age, 0.0f) * 1e6f);
+    int k = hist_head_;
+    for (int n = 1; n < hist_n_ && (uint32_t)(t_us_ - hist_[k].t_us) + 2500u < a; ++n)
+      k = (k + kHistN - 1) % kHistN;
+    return hist_[k];
+  }
+
+  static bool finite(const Vec3& v) {
+    return isfinite(v.x) && isfinite(v.y) && isfinite(v.z);
+  }
+  void healthCheck() {
+    for (int i = 0; i < kNx; ++i)
+      if (!(P_[i][i] > 0) || !isfinite((float)P_[i][i])) {
+        resetCov();
+        ++n_health_;
+        return;
+      }
+  }
+  float yawVar() const {
+    float s = 0.0f;
+    for (int i = 0; i < 3; ++i)
+      for (int j = 0; j < 3; ++j) s += Rmat(q_, 2, i) * (float)P_[i][j] * Rmat(q_, 2, j);
+    return s;
+  }
+
   static float pick(const Vec3& v, int i) { return i == 0 ? v.x : (i == 1 ? v.y : v.z); }
 
   // One scalar measurement update. `residual` is measurement minus NOMINAL
   // state; the part already explained by earlier scalar updates of the same
   // batch (H*dx_) is removed here, as sequential updates require. Joseph-stable covariance update.
   void scalarUpdate(const float* H, float residual, float R) {
-    // p_h = P * H^T  (covariance math in double; see P_ member note)
-    double p_h[kNx];
+    // p_h = P * H^T 
+    Cov p_h[kNx];
     for (int i = 0; i < kNx; ++i) {
-      double s = 0.0;
+      Cov s = 0;
       for (int j = 0; j < kNx; ++j) s += P_[i][j] * H[j];
       p_h[i] = s;
     }
-    double S = 0.0;
+    Cov S = 0;
     for (int i = 0; i < kNx; ++i) S += H[i] * p_h[i];
     S += R;
     if (S <= 1e-18) return;  // degenerate; skip
-    double K[kNx];
+    Cov K[kNx];
     for (int i = 0; i < kNx; ++i) K[i] = p_h[i] / S;
     for (int i = 0; i < kNx; ++i) residual -= H[i] * dx_[i];
     // dx += K * residual
     for (int i = 0; i < kNx; ++i) dx_[i] += static_cast<float>(K[i] * residual);
     // P <- (I - K H) P (I - K H)^T + K R K^T
     //   = P - K p_h^T - p_h K^T + (P_ii + R) K K^T   [H selects via p_h]
-    double Pii = 0.0;
+    Cov Pii = 0;
     for (int i = 0; i < kNx; ++i) Pii += H[i] * p_h[i];
-    const double krkr = Pii + R;
+    const Cov krkr = Pii + R;
     for (int i = 0; i < kNx; ++i)
       for (int j = 0; j < kNx; ++j)
         P_[i][j] = P_[i][j] - K[i] * p_h[j] - p_h[i] * K[j] + krkr * K[i] * K[j];
+    for (int i = 0; i < kNx; ++i)
+      for (int j = i + 1; j < kNx; ++j)
+        P_[i][j] = P_[j][i] = Cov(0.5) * (P_[i][j] + P_[j][i]);
   }
 
   // Initial attitude from resting specific force + measured body field.
@@ -281,33 +404,27 @@ class Eskf {
     return quatFromEuler(roll, pitch, yaw);
   }
 
-  // P <- Phi P Phi^T. Phi has 45 nonzeros of 225, so zero terms are skipped:
-  // double arithmetic is software-emulated on the ESP32 and the dense product
-  // is too slow for 200 Hz.
-  static void matMulSym(const double Phi[kNx][kNx], const double P[kNx][kNx],
-                        double out[kNx][kNx]) {
-    double TP[kNx][kNx];  // Phi^T
+  // P <- Phi P Phi^T. Phi has 45 nonzeros of 225, so zero terms are skipped.
+  static void matMulSym(const Cov Phi[kNx][kNx], const Cov P[kNx][kNx],
+                        Cov out[kNx][kNx]) {
+    Cov TP[kNx][kNx];  // Phi^T
     for (int i = 0; i < kNx; ++i)
       for (int j = 0; j < kNx; ++j) TP[i][j] = Phi[j][i];
-    double A[kNx][kNx];  // Phi * P
+    Cov A[kNx][kNx];  // Phi * P
     for (int i = 0; i < kNx; ++i)
       for (int j = 0; j < kNx; ++j) {
-        double s = 0.0;
+        Cov s = 0;
         for (int k = 0; k < kNx; ++k)
-          if (Phi[i][k] != 0.0) s += Phi[i][k] * P[k][j];
+          if (Phi[i][k] != 0) s += Phi[i][k] * P[k][j];
         A[i][j] = s;
       }
     for (int i = 0; i < kNx; ++i)
       for (int j = 0; j < kNx; ++j) {
-        double s = 0.0;
+        Cov s = 0;
         for (int k = 0; k < kNx; ++k)
-          if (TP[k][j] != 0.0) s += A[i][k] * TP[k][j];
+          if (TP[k][j] != 0) s += A[i][k] * TP[k][j];
         out[i][j] = s;
       }
-  }
-
-  static void diag(double P[kNx][kNx], double v) {
-    for (int i = 0; i < kNx; ++i) P[i][i] = v;
   }
 
   EskfConfig cfg_;
@@ -316,12 +433,16 @@ class Eskf {
   Vec3 p_ = v3(0, 0, 0);
   Vec3 bg_ = v3(0, 0, 0);
   Vec3 ba_ = v3(0, 0, 0);
-  float dx_[kNx];
-  // Covariance is stored and computed in double: in float32 the Phi*P*Phi^T
-  // and Joseph-update terms catastrophically cancel once P approaches its
-  // steady-state floor (~1e-4), driving diagonals negative and diverging the
-  // filter (root-caused via a double-precision A/B run, Dec 2026).
-  double P_[kNx][kNx];
+  Vec3 w_ = v3(0, 0, 0);
+  Vec3 a_ned_ = v3(0, 0, 0);
+  float dx_[kNx] = {};
+  Cov P_[kNx][kNx] = {};
+  Hist hist_[kHistN];
+  int hist_n_ = 0, hist_head_ = 0;
+  uint32_t t_us_ = 0;
+  int reject_run_ = 0;
+  uint32_t n_gps_rejected_ = 0, n_health_ = 0;
+  bool have_yaw_ = false;
   bool initialized_ = false;
   bool gps_seen_ = false;
 };

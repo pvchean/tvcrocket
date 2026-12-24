@@ -50,6 +50,7 @@
 #include "mpu9250_driver.h"
 #include "ubx_m8n.h"
 #include "eskf_core.h"
+#include "nav_state.h"
 #include "example_control.h"
 
 using namespace eskf;
@@ -72,6 +73,11 @@ constexpr uint32_t kTelemPeriodMs = 200;       // 5 Hz telemetry
 constexpr float kFieldDeclDeg = 0.0f;    // magnetic declination [deg, +east] (WMM)
 // Hard-iron offset [uT, body frame], from the `magcal` serial command.
 constexpr float kMagOffsetUt[3] = {0.0f, 0.0f, 0.0f};
+// GPS antenna position from the IMU [m, body frame: forward, right, down].
+constexpr float kGpsLever[3] = {0.0f, 0.0f, 0.0f};
+// GPS measurement delay [s]. ArduPilot AP_GPS_UBLOX::get_lag() uses 0.12 s for
+// the M8, from flight logs.
+constexpr float kGpsDelay = 0.12f;
 
 constexpr float kEarthRadius = 6371000.0f;  // m (equirectangular projection)
 
@@ -83,10 +89,15 @@ ubx::Parser  g_gps;
 EskfConfig makeConfig() {
   EskfConfig c{};
   c.arw   = 0.01f * kDeg2Rad;     // MPU-9250 gyro ARW 0.01 deg/s/sqrt(Hz)
-  c.vrw   = 300e-6f * kGravity;   // MPU-9250 accel VRW 300 ug/sqrt(Hz)
+  c.vrw   = 900e-6f * kGravity;   // 3 x MPU-9250 accel noise 300 ug/sqrt(Hz)
+  c.gyro_sf  = 0.03f;             // gyro scale tolerance +-3 %
+  c.accel_sf = 0.01f;             // accel scale/cross-axis; covers vibration
+  c.gate_sigma = 5.0f;            // GPS outlier gate
+  c.max_reject = 10;              // 2 s at 5 Hz, then trust the GPS again
+  c.gps_lever = v3(kGpsLever[0], kGpsLever[1], kGpsLever[2]);
   // Bias drift is mostly thermal (0.24 deg/s/C, 1.5 mg/C max. per datasheet).
   // These are tuning values: too small and the filter stops tracking the bias.
-  c.bg_rw = 2e-4f;                // gyro bias random walk (rad/s^2)/sqrt(Hz)
+  c.bg_rw = 4e-4f;                // gyro bias random walk (rad/s^2)/sqrt(Hz)
   c.ba_rw = 5e-4f;                // accel bias random walk (m/s^2)/sqrt(Hz)
   c.r_gps_pos = 2.12f;            // NEO-M8 position 1-sigma per axis [m]
   c.r_gps_vel = 0.074f;           // NEO-M8 velocity 1-sigma per axis [m/s]
@@ -109,7 +120,6 @@ landing::EffectorCmd g_cmd{};   // latest effector command (telemetry / output)
 bool g_armed = false;
 Vec3 g_p_sp{0, 0, 0};           // position setpoint [m, NED]
 float g_yaw_sp = 0.0f;          // yaw setpoint [rad]
-Vec3 g_w_body{0, 0, 0};         // latest bias-corrected body rates [rad/s]
 
 // ------------------------------------------------- startup state machine ---
 enum InitState : uint8_t {
@@ -123,6 +133,7 @@ bool     g_originSet = false;
 double   g_lat0 = 0.0, g_lon0 = 0.0;   // NED origin [deg]
 float    g_h0 = 0.0f;                  // NED origin altitude [m MSL]
 uint32_t g_lastPvtMs = 0;              // millis() of last valid 3D fix
+uint32_t g_lastGpsUsedMs = 0;          // millis() of last fix the filter accepted
 uint32_t g_collectStartMs = 0;         // start of current stationary window
 
 // Stationary-detection stats (running mean + per-axis variance of accel).
@@ -179,10 +190,14 @@ void tickStartup_() {
   if (g_initState != kCollectAccel) return;
   const uint32_t nowMs = millis();
   Vec3 meanAccel;
+  // With a working magnetometer, wait for a fresh sample: a start at yaw 0 would
+  // be wrong by up to 180 deg.
+  const bool magFresh = nowMs - g_lastMagMs < 250;
+  if (g_imu.magReady() && !magFresh) return;
   if (g_accN >= 200 && stationary_(&meanAccel) &&
       nowMs - g_lastPvtMs <= 2000) {
-    // Freshest mag sample (<250 ms old) or zero field (yaw -> 0).
-    const Vec3 magBody = (nowMs - g_lastMagMs < 250) ? g_lastMag : v3(0, 0, 0);
+    // No magnetometer: zero field, yaw starts at 0 and is marked not valid.
+    const Vec3 magBody = magFresh ? g_lastMag : v3(0, 0, 0);
     g_eskf.init(v3(0, 0, 0), v3(0, 0, 0), meanAccel, magBody,
                 kFieldDeclDeg * kDeg2Rad, g_gyroSum * (1.0f / (float)g_accN));
     g_initState = kRunning;
@@ -215,9 +230,11 @@ void handlePvt_() {
     }
   }
   if (g_initState == kRunning) {
-    g_eskf.updateGps(pvtToNed_(p),
+    if (g_eskf.updateGps(pvtToNed_(p),
                      v3(p.velN * 1e-3f, p.velE * 1e-3f, p.velD * 1e-3f),
-                     p.hAcc * 1e-3f, p.vAcc * 1e-3f, p.sAcc * 1e-3f);
+                     p.hAcc * 1e-3f, p.vAcc * 1e-3f, p.sAcc * 1e-3f,
+                     kGpsDelay))
+      g_lastGpsUsedMs = millis();
   }
 }
 
@@ -399,9 +416,6 @@ void loop() {
                     v3(gyro[0], gyro[1], gyro[2]));
     g_eskf.predict(v3(gyro[0], gyro[1], gyro[2]),
                    v3(accel[0], accel[1], accel[2]), g_dt);
-    // Body rates for the controller: raw gyro with the filter's bias estimate
-    // removed (the ESKF has no separate rate state).
-    g_w_body = v3(gyro[0], gyro[1], gyro[2]) - g_eskf.gyroBias();
   }
 
   // --- ~8 Hz magnetometer update (DRDY-gated inside readMag) ----------------
@@ -434,15 +448,47 @@ void loop() {
   }
 }
 
+// ------------------------------------------------------ estimator output ---
+// The state for a control system, at the time of the last IMU sample. Call it
+// from the same task as loop(). See nav_state.h.
+NavState readNavState() {
+  NavState n;
+  if (g_initState != kRunning) return n;  // all flags false
+  const auto& P = g_eskf.cov();
+  n.t_us = g_lastImuUs;
+  n.q = g_eskf.attitude();
+  n.euler = eulerFromQuat(n.q);
+  n.p_ned = g_eskf.position();
+  n.v_ned = g_eskf.velocity();
+  n.w_body = g_eskf.rates();
+  n.a_ned = g_eskf.accelNed();
+  n.sig_tilt = g_eskf.sigmaTilt();
+  n.sig_yaw = g_eskf.sigmaYaw();
+  n.sig_pos_h = sqrtf(fmaxf(P[kIdxP][kIdxP], P[kIdxP + 1][kIdxP + 1]));
+  n.sig_pos_v = sqrtf(P[kIdxP + 2][kIdxP + 2]);
+  n.sig_vel = sqrtf(fmaxf(fmaxf(P[kIdxV][kIdxV], P[kIdxV + 1][kIdxV + 1]),
+                          P[kIdxV + 2][kIdxV + 2]));
+  if (g_eskf.hasGps()) n.gps_age = (millis() - g_lastGpsUsedMs) * 1e-3f;
+  // IMU data must be fresh for any output to be valid. Limits: change them to
+  // what your controller tolerates.
+  const bool imuOk = (uint32_t)(micros() - g_lastImuUs) < 50000u;
+  n.tilt_ok = imuOk && n.sig_tilt < 5.0f * kDeg2Rad;
+  n.yaw_ok = imuOk && n.sig_yaw < 15.0f * kDeg2Rad;
+  n.vel_ok = n.tilt_ok && n.gps_age < 2.0f && n.sig_vel < 1.0f;
+  n.pos_ok = n.vel_ok && n.sig_pos_h < 5.0f;
+  return n;
+}
+
 // One control cycle on the freshest estimate (200 Hz, same cadence as the
 // IMU predict). No-op while disarmed.
 void stepControl_() {
   if (!g_armed) return;
   landing::EstState est;
-  est.q = g_eskf.attitude();
-  est.p_ned = g_eskf.position();
-  est.v_ned = g_eskf.velocity();
-  est.w_body = g_w_body;
+  const NavState nav = readNavState();
+  est.q = nav.q;
+  est.p_ned = nav.p_ned;
+  est.v_ned = nav.v_ned;
+  est.w_body = nav.w_body;
   g_cmd = g_ctrl.update(est, g_p_sp, g_yaw_sp, g_dt);
   writeEffectors(g_cmd);
 }
@@ -456,16 +502,19 @@ void printTelemetry_() {
                   (unsigned)g_accN);
     return;
   }
-  const Vec3 e = eulerFromQuat(g_eskf.attitude());
-  const Vec3 p = g_eskf.position(), v = g_eskf.velocity();
+  const NavState nav = readNavState();
+  const Vec3 e = nav.euler, p = nav.p_ned, v = nav.v_ned;
   Serial.printf("att %.1f %.1f %.1f | pos %.1f %.1f %.1f | vel %.2f %.2f %.2f | "
                 "T %.1f dP %.1f dR %.1f w1 %.1f w2 %.1f | m %.2f %s | "
-                "fix %u sv %u hAcc %umm age %ums | dtmax %.1fms\n",
+                "ok %c%c%c%c rej %u | fix %u sv %u hAcc %umm age %ums | dtmax %.1fms\n",
                 e.x * kRad2Deg, e.y * kRad2Deg, e.z * kRad2Deg,
                 p.x, p.y, p.z, v.x, v.y, v.z,
                 g_cmd.thrust, g_cmd.gimbal_pitch * kRad2Deg,
                 g_cmd.gimbal_roll * kRad2Deg, g_cmd.rotor_w1, g_cmd.rotor_w2,
                 g_ctrl.mHat(), g_armed ? "ARM" : "--",
+                nav.tilt_ok ? 'T' : '-', nav.yaw_ok ? 'Y' : '-',
+                nav.vel_ok ? 'V' : '-', nav.pos_ok ? 'P' : '-',
+                (unsigned)g_eskf.gpsRejected(),
                 (unsigned)f.fixType, (unsigned)f.numSV, (unsigned)f.hAcc,
                 (unsigned)(millis() - g_lastPvtMs), g_dtMax * 1e3f);
   g_dtMax = 0.0f;
